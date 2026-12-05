@@ -1,0 +1,743 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts << 'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.autoclicker.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.autoclicker.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml << 'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="Автокликер"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".ClickService"
+                      android:exported="false"
+                      android:label="Автокликер"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/autoclicker/app
+          cat > app/src/main/java/com/autoclicker/app/ClickService.kt << 'EOF_FILE'
+          package com.autoclicker.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.text.InputFilter
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.WindowManager.LayoutParams as LP
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          class ClickService : AccessibilityService() {
+
+              companion object {
+                  var instance: ClickService? = null
+                  const val PREFS = "clicker"
+              }
+
+              private val BG = Color.parseColor("#12141C")
+              private val CARD = Color.parseColor("#1D2030")
+              private val BORDER = Color.parseColor("#2E3350")
+              private val TEAL = Color.parseColor("#2DD4BF")
+              private val DARK = Color.parseColor("#04342C")
+              private val MUTED = Color.parseColor("#9AA0B8")
+
+              private val FLAGS = LP.FLAG_NOT_FOCUSABLE or LP.FLAG_LAYOUT_NO_LIMITS or
+                      LP.FLAG_LAYOUT_IN_SCREEN or LP.FLAG_NOT_TOUCH_MODAL
+
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var wm: WindowManager
+
+              private var panel: LinearLayout? = null
+              private var panelParams: LP? = null
+              private var bubble: TextView? = null
+              private val targets = mutableListOf<TextView>()
+              private val unitViews = mutableListOf<TextView>()
+              private lateinit var startBtn: TextView
+              private lateinit var counterView: TextView
+              private lateinit var input: EditText
+
+              private var advanced = false
+              private var running = false
+              private var index = 0
+              private var count = 0L
+              private var intervalValue = 20L
+              private var unitMs = 1L
+
+              private val units = listOf("мс" to 1L, "сек" to 1000L, "мин" to 60000L, "час" to 3600000L)
+              private val tick = Runnable { clickNext() }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun rect(fill: Int, r: Int, stroke: Int = 0) = GradientDrawable().apply {
+                  setColor(fill)
+                  cornerRadius = dp(r).toFloat()
+                  if (stroke != 0) setStroke(dp(1), stroke)
+              }
+
+              private fun oval(fill: Int, stroke: Int = 0) = GradientDrawable().apply {
+                  shape = GradientDrawable.OVAL
+                  setColor(fill)
+                  if (stroke != 0) setStroke(dp(2), stroke)
+              }
+
+              private fun label(text: String, size: Int, color: Int) = TextView(this).apply {
+                  this.text = text
+                  textSize = size.toFloat()
+                  gravity = Gravity.CENTER
+                  setTextColor(color)
+              }
+
+              private fun lin(w: Int, h: Int, top: Int = 0) =
+                  LinearLayout.LayoutParams(w, h).apply { topMargin = top }
+
+              private fun lp(w: Int, h: Int) = LP(
+                  w, h, LP.TYPE_ACCESSIBILITY_OVERLAY, FLAGS, PixelFormat.TRANSLUCENT
+              ).apply { gravity = Gravity.TOP or Gravity.START }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {
+                  if (running) stop()
+              }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  hideOverlay()
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              fun showOverlay(adv: Boolean) {
+                  hideOverlay()
+                  advanced = adv
+                  buildPanel()
+                  addTarget()
+              }
+
+              fun hideOverlay() {
+                  if (running) stop()
+                  panel?.let { runCatching { wm.removeView(it) } }
+                  bubble?.let { runCatching { wm.removeView(it) } }
+                  targets.forEach { runCatching { wm.removeView(it) } }
+                  panel = null
+                  bubble = null
+                  targets.clear()
+                  unitViews.clear()
+              }
+
+              private fun buildPanel() {
+                  val p = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(dp(8), dp(4), dp(8), dp(10))
+                      background = rect(CARD, 24, BORDER)
+                  }
+
+                  val handle = label("≡", 20, MUTED)
+                  p.addView(handle, lin(dp(60), dp(26)))
+
+                  startBtn = label("▶", 20, DARK).apply {
+                      background = oval(TEAL)
+                      typeface = Typeface.DEFAULT_BOLD
+                      setOnClickListener { if (running) stop() else start() }
+                  }
+                  p.addView(startBtn, lin(dp(44), dp(44), dp(2)))
+
+                  p.addView(label("Клик раз в", 11, MUTED), lin(WindowManager.LayoutParams.WRAP_CONTENT, dp(20), dp(8)))
+
+                  input = EditText(this).apply {
+                      setText(intervalValue.toString())
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                      filters = arrayOf(InputFilter.LengthFilter(6))
+                      gravity = Gravity.CENTER
+                      textSize = 18f
+                      setTextColor(Color.WHITE)
+                      background = rect(BG, 12, TEAL)
+                      setPadding(0, 0, 0, 0)
+                      imeOptions = EditorInfo.IME_ACTION_DONE
+                      setSingleLine()
+                      setOnTouchListener { _, e ->
+                          if (e.action == MotionEvent.ACTION_DOWN) {
+                              setPanelFocusable(true)
+                              ui.postDelayed({
+                                  requestFocus()
+                                  val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                                  imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                              }, 120)
+                          }
+                          false
+                      }
+                      setOnEditorActionListener { _, _, _ ->
+                          commitInput()
+                          true
+                      }
+                  }
+                  p.addView(input, lin(dp(76), dp(40)))
+
+                  unitViews.clear()
+                  for (row in units.chunked(2)) {
+                      val r = LinearLayout(this)
+                      for ((name, ms) in row) {
+                          val c = label(name, 12, MUTED)
+                          c.tag = ms
+                          c.setOnClickListener { selectUnit(ms) }
+                          unitViews.add(c)
+                          r.addView(c, LinearLayout.LayoutParams(dp(34), dp(30)).apply {
+                              setMargins(dp(2), dp(2), dp(2), dp(2))
+                          })
+                      }
+                      p.addView(r, lin(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, dp(2)))
+                  }
+                  selectUnit(unitMs)
+
+                  counterView = label("0", 15, Color.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
+                  p.addView(counterView, lin(dp(76), dp(28), dp(6)))
+
+                  if (advanced) {
+                      val row = LinearLayout(this)
+                      val plus = label("+", 20, DARK).apply {
+                          background = rect(TEAL, 10)
+                          setOnClickListener { if (!running) addTarget() }
+                      }
+                      val minus = label("−", 20, MUTED).apply {
+                          background = rect(BG, 10)
+                          setOnClickListener { if (!running) removeTarget() }
+                      }
+                      row.addView(plus, LinearLayout.LayoutParams(dp(34), dp(34)).apply { setMargins(dp(2), 0, dp(2), 0) })
+                      row.addView(minus, LinearLayout.LayoutParams(dp(34), dp(34)).apply { setMargins(dp(2), 0, dp(2), 0) })
+                      p.addView(row, lin(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, dp(4)))
+                  }
+
+                  val bottom = LinearLayout(this)
+                  val minimize = label("—", 18, MUTED).apply { setOnClickListener { minimize() } }
+                  val close = label("✕", 16, MUTED).apply { setOnClickListener { hideOverlay() } }
+                  bottom.addView(minimize, LinearLayout.LayoutParams(dp(38), dp(34)))
+                  bottom.addView(close, LinearLayout.LayoutParams(dp(38), dp(34)))
+                  p.addView(bottom, lin(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, dp(4)))
+
+                  val params = lp(LP.WRAP_CONTENT, LP.WRAP_CONTENT).apply {
+                      x = dp(6)
+                      y = dp(110)
+                      softInputMode = LP.SOFT_INPUT_ADJUST_NOTHING
+                  }
+                  handle.setOnTouchListener(dragVertical(params, p))
+                  wm.addView(p, params)
+                  panel = p
+                  panelParams = params
+
+                  val b = label("▶", 18, DARK).apply {
+                      background = oval(TEAL, Color.WHITE)
+                      visibility = View.GONE
+                  }
+                  val bp = lp(dp(46), dp(46)).apply { x = dp(6); y = dp(110) }
+                  attachBubbleTouch(b, bp)
+                  wm.addView(b, bp)
+                  bubble = b
+              }
+
+              private fun dragVertical(p: LP, v: View): View.OnTouchListener {
+                  var dy = 0f
+                  return View.OnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> dy = p.y - e.rawY
+                          MotionEvent.ACTION_MOVE -> {
+                              p.y = (e.rawY + dy).toInt().coerceAtLeast(0)
+                              wm.updateViewLayout(v, p)
+                          }
+                      }
+                      true
+                  }
+              }
+
+              private fun attachBubbleTouch(b: TextView, bp: LP) {
+                  var sx = 0f
+                  var sy = 0f
+                  var dx = 0f
+                  var dy = 0f
+                  var moved = false
+                  b.setOnTouchListener { v, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              sx = e.rawX; sy = e.rawY
+                              dx = bp.x - e.rawX; dy = bp.y - e.rawY
+                              moved = false
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              if (abs(e.rawX - sx) > dp(6) || abs(e.rawY - sy) > dp(6)) moved = true
+                              bp.x = (e.rawX + dx).toInt()
+                              bp.y = (e.rawY + dy).toInt()
+                              wm.updateViewLayout(v, bp)
+                          }
+                          MotionEvent.ACTION_UP -> if (!moved) restore()
+                      }
+                      true
+                  }
+              }
+
+              private fun minimize() {
+                  panel?.visibility = View.GONE
+                  bubble?.apply { text = startBtn.text; visibility = View.VISIBLE }
+              }
+
+              private fun restore() {
+                  bubble?.visibility = View.GONE
+                  panel?.visibility = View.VISIBLE
+              }
+
+              private fun selectUnit(ms: Long) {
+                  unitMs = ms
+                  for (u in unitViews) {
+                      val on = (u.tag as Long) == ms
+                      u.background = rect(if (on) TEAL else BG, 8)
+                      u.setTextColor(if (on) DARK else MUTED)
+                  }
+              }
+
+              private fun setPanelFocusable(on: Boolean) {
+                  val p = panelParams ?: return
+                  val v = panel ?: return
+                  p.flags = if (on) p.flags and LP.FLAG_NOT_FOCUSABLE.inv() else p.flags or LP.FLAG_NOT_FOCUSABLE
+                  wm.updateViewLayout(v, p)
+              }
+
+              private fun commitInput() {
+                  val v = input.text.toString().toLongOrNull() ?: 0L
+                  intervalValue = if (v < 1) 1 else v
+                  input.setText(intervalValue.toString())
+                  input.clearFocus()
+                  val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                  imm.hideSoftInputFromWindow(input.windowToken, 0)
+                  setPanelFocusable(false)
+              }
+
+              private fun interval() = (intervalValue * unitMs).coerceAtLeast(1L)
+
+              private fun addTarget() {
+                  val size = dp(52)
+                  val v = TextView(this).apply {
+                      text = (targets.size + 1).toString()
+                      gravity = Gravity.CENTER
+                      textSize = 16f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(DARK)
+                      background = oval(Color.parseColor("#CC2DD4BF"), Color.WHITE)
+                  }
+                  val dm = resources.displayMetrics
+                  val p = lp(size, size).apply {
+                      x = dm.widthPixels / 2 - size / 2 + targets.size * dp(18)
+                      y = dm.heightPixels / 2 - size / 2 + targets.size * dp(18)
+                  }
+                  var dx = 0f
+                  var dy = 0f
+                  v.setOnTouchListener { view, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { dx = p.x - e.rawX; dy = p.y - e.rawY }
+                          MotionEvent.ACTION_MOVE -> {
+                              p.x = (e.rawX + dx).toInt()
+                              p.y = (e.rawY + dy).toInt()
+                              wm.updateViewLayout(view, p)
+                          }
+                      }
+                      true
+                  }
+                  wm.addView(v, p)
+                  targets.add(v)
+              }
+
+              private fun removeTarget() {
+                  if (targets.size <= 1) return
+                  val last = targets.removeAt(targets.size - 1)
+                  runCatching { wm.removeView(last) }
+              }
+
+              private fun lockTargets(lock: Boolean) {
+                  for (t in targets) {
+                      val p = t.layoutParams as LP
+                      p.flags = if (lock) p.flags or LP.FLAG_NOT_TOUCHABLE else p.flags and LP.FLAG_NOT_TOUCHABLE.inv()
+                      t.alpha = if (lock) 0.45f else 1f
+                      wm.updateViewLayout(t, p)
+                  }
+              }
+
+              private fun start() {
+                  commitInput()
+                  running = true
+                  index = 0
+                  count = 0
+                  counterView.text = "0"
+                  lockTargets(true)
+                  startBtn.text = "■"
+                  bubble?.text = "■"
+                  startBtn.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                  clickNext()
+              }
+
+              private fun stop() {
+                  running = false
+                  ui.removeCallbacks(tick)
+                  lockTargets(false)
+                  startBtn.text = "▶"
+                  bubble?.text = "▶"
+                  startBtn.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                  val prefs = getSharedPreferences(PREFS, 0)
+                  prefs.edit().putLong("total", prefs.getLong("total", 0L) + count).apply()
+                  count = 0
+              }
+
+              private fun clickNext() {
+                  if (!running || targets.isEmpty()) return
+                  val t = targets[index % targets.size]
+                  index = (index + 1) % targets.size
+
+                  val loc = IntArray(2)
+                  t.getLocationOnScreen(loc)
+                  val x = loc[0] + t.width / 2f
+                  val y = loc[1] + t.height / 2f
+
+                  val path = Path().apply { moveTo(x, y) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0, 1))
+                      .build()
+
+                  val begin = SystemClock.uptimeMillis()
+                  val ok = dispatchGesture(gesture, object : GestureResultCallback() {
+                      override fun onCompleted(g: GestureDescription?) = scheduleNext(begin)
+                      override fun onCancelled(g: GestureDescription?) = scheduleNext(begin)
+                  }, null)
+
+                  if (ok) {
+                      count++
+                      counterView.text = count.toString()
+                  } else {
+                      scheduleNext(begin)
+                  }
+              }
+
+              private fun scheduleNext(begin: Long) {
+                  if (!running) return
+                  val wait = (interval() - (SystemClock.uptimeMillis() - begin)).coerceAtLeast(0L)
+                  ui.postDelayed(tick, wait)
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/autoclicker/app
+          cat > app/src/main/java/com/autoclicker/app/MainActivity.kt << 'EOF_FILE'
+          package com.autoclicker.app
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private val bg = Color.parseColor("#12141C")
+              private val card = Color.parseColor("#1D2030")
+              private val border = Color.parseColor("#2E3350")
+              private val teal = Color.parseColor("#2DD4BF")
+              private val dark = Color.parseColor("#04342C")
+              private val muted = Color.parseColor("#9AA0B8")
+
+              private lateinit var simpleTab: TextView
+              private lateinit var advTab: TextView
+              private lateinit var totalView: TextView
+              private lateinit var hint: TextView
+              private var advanced = false
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun rect(fill: Int, r: Int, stroke: Int = 0) = GradientDrawable().apply {
+                  setColor(fill)
+                  cornerRadius = dp(r).toFloat()
+                  if (stroke != 0) setStroke(dp(1), stroke)
+              }
+
+              private fun oval(fill: Int, stroke: Int = 0, width: Int = 1) = GradientDrawable().apply {
+                  shape = GradientDrawable.OVAL
+                  setColor(fill)
+                  if (stroke != 0) setStroke(dp(width), stroke)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = bg
+                  window.navigationBarColor = bg
+                  advanced = getSharedPreferences(ClickService.PREFS, 0).getBoolean("advanced", false)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setBackgroundColor(bg)
+                      setPadding(dp(24), dp(48), dp(24), dp(32))
+                  }
+
+                  val pill = LinearLayout(this).apply {
+                      background = rect(card, 30, border)
+                      setPadding(dp(4), dp(4), dp(4), dp(4))
+                  }
+                  simpleTab = tab("Простой") { setMode(false) }
+                  advTab = tab("Продвинутый") { setMode(true) }
+                  pill.addView(simpleTab, LinearLayout.LayoutParams(0, dp(42), 1f))
+                  pill.addView(advTab, LinearLayout.LayoutParams(0, dp(42), 1f))
+                  root.addView(pill, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                  root.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+
+                  val ring = FrameLayout(this).apply {
+                      background = oval(Color.TRANSPARENT, Color.parseColor("#402DD4BF"), 2)
+                  }
+                  val start = TextView(this).apply {
+                      text = "▶\nСтарт"
+                      textSize = 20f
+                      typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                      setTextColor(dark)
+                      background = oval(teal)
+                      setOnClickListener { onStartPressed() }
+                  }
+                  ring.addView(start, FrameLayout.LayoutParams(dp(160), dp(160), Gravity.CENTER))
+                  root.addView(ring, LinearLayout.LayoutParams(dp(200), dp(200)))
+
+                  totalView = TextView(this).apply {
+                      textSize = 30f
+                      typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.parseColor("#E8EAF2"))
+                  }
+                  root.addView(totalView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(36) })
+
+                  val totalLabel = TextView(this).apply {
+                      text = "кликов за всё время"
+                      textSize = 12f
+                      gravity = Gravity.CENTER
+                      setTextColor(muted)
+                  }
+                  root.addView(totalLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                  root.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+
+                  hint = TextView(this).apply {
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                      setTextColor(muted)
+                  }
+                  root.addView(hint, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                  setContentView(root)
+                  refreshTabs()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val total = getSharedPreferences(ClickService.PREFS, 0).getLong("total", 0L)
+                  totalView.text = String.format("%,d", total).replace(',', ' ')
+                  hint.text = if (ClickService.instance != null) "Доступ включён" else "Доступ не включён. Нажмите «Старт», откроются настройки."
+              }
+
+              private fun tab(label: String, onClick: () -> Unit) = TextView(this).apply {
+                  text = label
+                  textSize = 14f
+                  gravity = Gravity.CENTER
+                  setOnClickListener { onClick() }
+              }
+
+              private fun setMode(adv: Boolean) {
+                  advanced = adv
+                  getSharedPreferences(ClickService.PREFS, 0).edit().putBoolean("advanced", adv).apply()
+                  refreshTabs()
+              }
+
+              private fun refreshTabs() {
+                  fun style(t: TextView, on: Boolean) {
+                      t.background = if (on) rect(teal, 30) else rect(Color.TRANSPARENT, 30)
+                      t.setTextColor(if (on) dark else muted)
+                      t.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                  }
+                  style(simpleTab, !advanced)
+                  style(advTab, advanced)
+              }
+
+              private fun onStartPressed() {
+                  val service = ClickService.instance
+                  if (service == null) {
+                      Toast.makeText(this, "Включите «Автокликер» в списке служб", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  } else {
+                      service.showOverlay(advanced)
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher.xml << 'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#12141C"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#2DD4BF"
+                  android:pathData="M54,54m-30,0a30,30 0 1,1 60,0a30,30 0 1,1 -60,0" />
+              <path
+                  android:fillColor="#04342C"
+                  android:pathData="M46,40L46,68L70,54z" />
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/clicker_strings.xml << 'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="clicker_accessibility_description">Позволяет приложению делать нажатия на экране в выбранных вами точках.</string>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml << 'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/clicker_accessibility_description" />
+          EOF_FILE
+          mkdir -p .
+          cat > build.gradle.kts << 'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p .
+          cat > gradle.properties << 'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF_FILE
+          mkdir -p .
+          cat > settings.gradle.kts << 'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Autoclicker"
+          include(":app")
+          EOF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Autoclicker-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
